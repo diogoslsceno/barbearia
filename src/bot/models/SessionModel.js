@@ -1,16 +1,33 @@
-class SessionModel {
-  constructor() {
-    this.sessions = {}
-    this.ttl = 30 * 60 * 1000 // 30 minutos em milissegundos
+const config = require("../../config/barbershop")
 
-    // Limpeza periódica automática a cada 10 minutos
-    if (typeof setInterval !== "undefined") {
-      setInterval(() => this.cleanup(), 10 * 60 * 1000).unref()
+class SessionModel {
+  /**
+   * Gerencia sessões de atendimento em memória com expiração por TTL.
+   */
+  constructor({
+    ttlMs = config.SESSION_TTL_MS,
+    cleanupIntervalMs = config.SESSION_CLEANUP_INTERVAL_MS,
+    autoStartCleanup = true,
+    nowFn = () => Date.now(),
+  } = {}) {
+    this.sessions = {}
+    this.ttl = ttlMs
+    this.nowFn = nowFn
+    this._cleanupTimer = null
+
+    if (autoStartCleanup && typeof setInterval !== "undefined") {
+      this._cleanupTimer = setInterval(
+        () => this.cleanup(),
+        cleanupIntervalMs
+      )
+      if (typeof this._cleanupTimer.unref === "function") {
+        this._cleanupTimer.unref()
+      }
     }
   }
 
   get(number) {
-    const now = Date.now()
+    const now = this.nowFn()
     if (!this.sessions[number]) {
       this.reset(number)
     } else {
@@ -22,12 +39,13 @@ class SessionModel {
   reset(number) {
     this.sessions[number] = {
       step: "start",
-      lastAccess: Date.now(),
+      lastAccess: this.nowFn(),
       data: {
         service: null,
         barber: null,
         date: null,
         time: null,
+        availableTimes: [],
       },
     }
   }
@@ -35,17 +53,17 @@ class SessionModel {
   setStep(number, step) {
     const session = this.get(number)
     session.step = step
-    session.lastAccess = Date.now()
+    session.lastAccess = this.nowFn()
   }
 
   setData(number, key, value) {
     const session = this.get(number)
     session.data[key] = value
-    session.lastAccess = Date.now()
+    session.lastAccess = this.nowFn()
   }
 
   cleanup() {
-    const now = Date.now()
+    const now = this.nowFn()
     let count = 0
     for (const [number, session] of Object.entries(this.sessions)) {
       if (now - session.lastAccess > this.ttl) {
@@ -54,9 +72,19 @@ class SessionModel {
       }
     }
     if (count > 0) {
-      console.log(`🧹 Limpeza de sessões concluída: ${count} sessão(ões) inativa(s) removida(s) da memória.`)
+      console.log(
+        `🧹 Limpeza de sessões concluída: ${count} sessão(ões) inativa(s) removida(s) da memória.`
+      )
+    }
+    return count
+  }
+
+  stopCleanup() {
+    if (this._cleanupTimer) {
+      clearInterval(this._cleanupTimer)
+      this._cleanupTimer = null
     }
   }
 }
 
-module.exports = new SessionModel()
+module.exports = SessionModel

@@ -1,42 +1,53 @@
 const moment = require("moment-timezone")
+const config = require("../../config/barbershop")
 const DataModel = require("../models/DataModel")
 const BotView = require("../views/BotView")
-const SessionModel = require("../models/SessionModel")
 const { typing } = require("../../shared/utils")
 
 class BookingController {
-  constructor(client) {
+  constructor(
+    client,
+    {
+      sessionModel,
+      bookingRepository,
+      typingFn = typing,
+      nowProvider = () => moment().tz(config.TIMEZONE),
+    } = {}
+  ) {
     this.client = client
+    this.sessionModel = sessionModel
+    this.bookingRepository = bookingRepository
+    this.typingFn = typingFn
+    this.nowProvider = nowProvider
   }
 
   async handle(number, text, session, chat) {
-    const step = session.step
-
-    switch (step) {
+    switch (session.step) {
       case "agendar_servico":
         return this.handleService(number, text, chat)
       case "agendar_barbeiro":
         return this.handleBarber(number, text, chat)
       case "agendar_data":
-        return this.handleDate(number, text, chat)
+        return this.handleDate(number, text, session, chat)
       case "agendar_horario":
-        return this.handleTime(number, text, chat)
+        return this.handleTime(number, text, session, chat)
       case "agendar_confirmacao":
-        return this.handleConfirmation(number, text, chat)
+        return this.handleConfirmation(number, text, session, chat)
       default:
         return false
     }
   }
 
   async handleService(number, text, chat) {
-    if (DataModel.SERVICOS[text]) {
-      SessionModel.setData(number, "service", DataModel.SERVICOS[text])
-      SessionModel.setStep(number, "agendar_barbeiro")
-      await typing(chat)
+    if (/^\d+$/.test(text) && DataModel.SERVICOS[text]) {
+      this.sessionModel.setData(number, "service", DataModel.SERVICOS[text])
+      this.sessionModel.setStep(number, "agendar_barbeiro")
+      await this.typingFn(chat)
       await this.client.sendMessage(number, BotView.menuBarbeiros())
       return true
     }
-    await typing(chat, 1000)
+
+    await this.typingFn(chat, 1000)
     await this.client.sendMessage(
       number,
       BotView.erroOpcaoInvalida() + "\n\n" + BotView.menuServicos()
@@ -45,17 +56,15 @@ class BookingController {
   }
 
   async handleBarber(number, text, chat) {
-    if (DataModel.BARBEIROS[text]) {
-      SessionModel.setData(number, "barber", DataModel.BARBEIROS[text])
-      SessionModel.setStep(number, "agendar_data")
-      await typing(chat)
-      await this.client.sendMessage(
-        number,
-        "🗓  *Qual a data desejada?*\n\nDigite no formato *DD/MM/YYYY*\nEx: _25/06/2026_"
-      )
+    if (/^\d+$/.test(text) && DataModel.BARBEIROS[text]) {
+      this.sessionModel.setData(number, "barber", DataModel.BARBEIROS[text])
+      this.sessionModel.setStep(number, "agendar_data")
+      await this.typingFn(chat)
+      await this.client.sendMessage(number, BotView.solicitarData())
       return true
     }
-    await typing(chat, 1000)
+
+    await this.typingFn(chat, 1000)
     await this.client.sendMessage(
       number,
       BotView.erroOpcaoInvalida() + "\n\n" + BotView.menuBarbeiros()
@@ -63,97 +72,155 @@ class BookingController {
     return true
   }
 
-  async handleDate(number, text, chat) {
+  async _getAvailableHours(dateMoment, dateStr, barber) {
+    const baseHours = DataModel.getHorariosParaData(
+      dateMoment,
+      this.nowProvider()
+    )
+    if (!this.bookingRepository || baseHours.length === 0) {
+      return baseHours
+    }
+    const booked = await this.bookingRepository.getBookedTimes(barber, dateStr)
+    return baseHours.filter((hour) => !booked.includes(hour))
+  }
+
+  async handleDate(number, text, session, chat) {
     const dataRegex = /^(\d{2})\/(\d{2})\/(\d{4})$/
-    if (dataRegex.test(text)) {
-      const [, dd, mm, yyyy] = text.match(dataRegex)
-      const data = moment(`${yyyy}-${mm}-${dd}`, "YYYY-MM-DD", true)
-
-      if (!data.isValid() || data.isBefore(moment(), "day")) {
-        await typing(chat, 1000)
-        await this.client.sendMessage(
-          number,
-          "⚠️  Data inválida ou passada. Digite uma data futura no formato *DD/MM/YYYY*."
-        )
-        return true
-      }
-      if (data.day() === 0) {
-        await typing(chat, 1000)
-        await this.client.sendMessage(
-          number,
-          "⚠️  Não abrimos aos domingos. Escolha outro dia. 😊"
-        )
-        return true
-      }
-
-      SessionModel.setData(number, "date", text)
-      SessionModel.setStep(number, "agendar_horario")
-      await typing(chat)
-      await this.client.sendMessage(number, BotView.menuHorarios())
+    if (!dataRegex.test(text)) {
+      await this.typingFn(chat, 1000)
+      await this.client.sendMessage(number, BotView.erroFormatoData())
       return true
     }
-    await typing(chat, 1000)
-    await this.client.sendMessage(
-      number,
-      "⚠️  Formato inválido. Digite a data assim: *DD/MM/YYYY*\nEx: _25/06/2026_"
-    )
-    return true
-  }
 
-  async handleTime(number, text, chat) {
-    const idx = parseInt(text) - 1
-    const horarios = DataModel.HORARIOS
-    if (!isNaN(idx) && horarios[idx]) {
-      SessionModel.setData(number, "time", horarios[idx])
-      SessionModel.setStep(number, "agendar_confirmacao")
-      await typing(chat)
+    const [, dd, mm, yyyy] = text.match(dataRegex)
+    const data = moment.tz(
+      `${yyyy}-${mm}-${dd}`,
+      "YYYY-MM-DD",
+      true,
+      config.TIMEZONE
+    )
+    const now = this.nowProvider()
+
+    if (!data.isValid() || data.isBefore(now, "day")) {
+      await this.typingFn(chat, 1000)
+      await this.client.sendMessage(number, BotView.erroDataInvalidaOuPassada())
+      return true
+    }
+
+    if (data.day() === 0) {
+      await this.typingFn(chat, 1000)
+      await this.client.sendMessage(number, BotView.erroDomingoFechado())
+      return true
+    }
+
+    const availableTimes = await this._getAvailableHours(
+      data,
+      text,
+      session.data.barber
+    )
+    if (availableTimes.length === 0) {
+      await this.typingFn(chat, 1000)
       await this.client.sendMessage(
         number,
-        BotView.resumoAgendamento(SessionModel.get(number).data)
+        BotView.erroSemHorariosDisponiveis(text, session.data.barber)
       )
       return true
     }
-    await typing(chat, 1000)
+
+    this.sessionModel.setData(number, "date", text)
+    this.sessionModel.setData(number, "availableTimes", availableTimes)
+    this.sessionModel.setStep(number, "agendar_horario")
+    await this.typingFn(chat)
+    await this.client.sendMessage(number, BotView.menuHorarios(availableTimes))
+    return true
+  }
+
+  async handleTime(number, text, session, chat) {
+    const availableTimes =
+      session.data.availableTimes && session.data.availableTimes.length > 0
+        ? session.data.availableTimes
+        : DataModel.HORARIOS
+
+    if (/^\d+$/.test(text)) {
+      const idx = Number(text) - 1
+      if (idx >= 0 && idx < availableTimes.length) {
+        this.sessionModel.setData(number, "time", availableTimes[idx])
+        this.sessionModel.setStep(number, "agendar_confirmacao")
+        await this.typingFn(chat)
+        await this.client.sendMessage(
+          number,
+          BotView.resumoAgendamento(this.sessionModel.get(number).data)
+        )
+        return true
+      }
+    }
+
+    await this.typingFn(chat, 1000)
     await this.client.sendMessage(
       number,
-      BotView.erroOpcaoInvalida() + "\n\n" + BotView.menuHorarios()
+      BotView.erroOpcaoInvalida() + "\n\n" + BotView.menuHorarios(availableTimes)
     )
     return true
   }
 
-  async handleConfirmation(number, text, chat) {
+  async handleConfirmation(number, text, session, chat) {
     if (text === "1") {
-      const data = SessionModel.get(number).data
-      await typing(chat, 2000)
-      await this.client.sendMessage(
-        number,
-        "✅  *Agendamento confirmado!*\n\n" +
-          `✂️  ${data.service.nome}\n` +
-          `💈  ${data.barber}\n` +
-          `🗓  ${data.date} às ${data.time}\n\n` +
-          "Te esperamos! Qualquer dúvida é só chamar. ✂️\n\n" +
-          "_Digite *menu* para voltar ao início._"
-      )
-      SessionModel.reset(number)
+      const data = session.data
+      if (this.bookingRepository) {
+        try {
+          await this.bookingRepository.createBooking({
+            customerNumber: number,
+            service: data.service,
+            barber: data.barber,
+            date: data.date,
+            time: data.time,
+          })
+        } catch (err) {
+          if (err.code === "SLOT_TAKEN") {
+            const [dd, mm, yyyy] = data.date.split("/")
+            const dateMoment = moment.tz(
+              `${yyyy}-${mm}-${dd}`,
+              "YYYY-MM-DD",
+              true,
+              config.TIMEZONE
+            )
+            const remaining = await this._getAvailableHours(
+              dateMoment,
+              data.date,
+              data.barber
+            )
+            this.sessionModel.setData(number, "availableTimes", remaining)
+            this.sessionModel.setStep(
+              number,
+              remaining.length > 0 ? "agendar_horario" : "agendar_data"
+            )
+            await this.typingFn(chat, 1000)
+            await this.client.sendMessage(
+              number,
+              BotView.erroHorarioOcupado(remaining)
+            )
+            return true
+          }
+          throw err
+        }
+      }
+
+      await this.typingFn(chat, 2000)
+      await this.client.sendMessage(number, BotView.agendamentoConfirmado(data))
+      this.sessionModel.reset(number)
       return true
     }
 
     if (text === "2") {
-      SessionModel.reset(number)
-      await typing(chat, 1000)
-      await this.client.sendMessage(
-        number,
-        "❌ Agendamento cancelado.\n\n" + BotView.menuPrincipal()
-      )
-      SessionModel.setStep(number, "menu")
+      this.sessionModel.reset(number)
+      await this.typingFn(chat, 1000)
+      await this.client.sendMessage(number, BotView.agendamentoCancelado())
+      this.sessionModel.setStep(number, "menu")
       return true
     }
 
-    await typing(chat, 1000)
-    await this.client.sendMessage(
-      number,
-      "Digite *1* para confirmar ou *2* para cancelar."
-    )
+    await this.typingFn(chat, 1000)
+    await this.client.sendMessage(number, BotView.instrucaoConfirmacao())
     return true
   }
 }

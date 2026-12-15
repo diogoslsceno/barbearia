@@ -7,6 +7,13 @@ build/
 # WhatsApp Session
 .wwebjs_auth/
 .wwebjs_cache/
+.baileys_auth/
+.baileys_cache/
+assets/qrcode.png
+
+# Local Persistence
+data/*.json
+data/*.tmp*
 
 # Logs
 npm-debug.log*

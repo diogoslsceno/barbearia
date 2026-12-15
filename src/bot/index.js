@@ -1,85 +1,235 @@
 const qrcodeTerminal = require("qrcode-terminal")
 const QRCode = require("qrcode")
-const { Client, LocalAuth } = require("whatsapp-web.js")
-const ChatController = require("./controllers/ChatController")
 const fs = require("fs")
 const path = require("path")
+const config = require("../config/barbershop")
+const ChatController = require("./controllers/ChatController")
+
+const DISCONNECT_REASON = {
+  loggedOut: 401,
+  forbidden: 403,
+  connectionReplaced: 440,
+  restartRequired: 515,
+}
+
+function createSilentLogger() {
+  const noop = () => {}
+  const logger = {
+    level: "silent",
+    trace: noop,
+    debug: noop,
+    info: noop,
+    warn: noop,
+    error: noop,
+    fatal: noop,
+    child() {
+      return logger
+    },
+  }
+  return logger
+}
+
+function unwrapMessageContent(message) {
+  if (!message) return null
+  if (message.ephemeralMessage?.message) {
+    return unwrapMessageContent(message.ephemeralMessage.message)
+  }
+  if (message.viewOnceMessage?.message) {
+    return unwrapMessageContent(message.viewOnceMessage.message)
+  }
+  if (message.viewOnceMessageV2?.message) {
+    return unwrapMessageContent(message.viewOnceMessageV2.message)
+  }
+  return message
+}
+
+function extractMessageText(waMessage) {
+  const content = unwrapMessageContent(waMessage?.message)
+  if (!content) return ""
+  return (
+    content.conversation ||
+    content.extendedTextMessage?.text ||
+    content.imageMessage?.caption ||
+    content.videoMessage?.caption ||
+    content.buttonsResponseMessage?.selectedDisplayText ||
+    content.listResponseMessage?.title ||
+    ""
+  )
+}
+
+async function defaultSocketFactory({ authPath }) {
+  const baileys = await import("@whiskeysockets/baileys")
+  const makeWASocket = baileys.default || baileys.makeWASocket
+  const { useMultiFileAuthState, fetchLatestBaileysVersion, Browsers } = baileys
+
+  fs.mkdirSync(authPath, { recursive: true })
+  const { state, saveCreds } = await useMultiFileAuthState(authPath)
+  const { version } = await fetchLatestBaileysVersion().catch(() => ({
+    version: undefined,
+  }))
+
+  const sock = makeWASocket({
+    ...(version ? { version } : {}),
+    auth: state,
+    logger: createSilentLogger(),
+    browser: Browsers.ubuntu("Chrome"),
+    markOnlineOnConnect: false,
+  })
+
+  return { sock, saveCreds }
+}
 
 class BarberBot {
-  constructor() {
-    this.createNewClient()
-  }
-
-  createNewClient() {
-    this.client = new Client({
-      authStrategy: new LocalAuth(),
-      puppeteer: {
-        headless: true,
-        args: [
-          "--no-sandbox",
-          "--disable-setuid-sandbox",
-          "--disable-dev-shm-usage",
-          "--disable-gpu",
-          "--single-process",
-        ],
+  constructor({
+    authPath = config.AUTH_DIR,
+    qrPath = config.QR_FILE,
+    restartDelayMs = 5000,
+    socketFactory = defaultSocketFactory,
+  } = {}) {
+    this.authPath = authPath
+    this.qrPath = qrPath
+    this.restartDelayMs = restartDelayMs
+    this.socketFactory = socketFactory
+    this.isRestarting = false
+    this.isShuttingDown = false
+    this._restartTimer = null
+    this.sock = null
+    this.chatController = null
+    this.clientAdapter = {
+      sendMessage: async (jid, text) => {
+        if (!this.sock) {
+          throw new Error("Socket WhatsApp não está conectado.")
+        }
+        await this.sock.sendMessage(jid, { text })
       },
-    })
-
-    this.chatController = new ChatController(this.client)
+    }
   }
 
-  initialize() {
-    this.client.on("qr", async (qr) => {
-      console.log("📲 Escaneie o QR Code abaixo com o WhatsApp:")
-      qrcodeTerminal.generate(qr, { small: true })
-
-      // Salvar QR Code como imagem png
-      const qrPath = path.join(__dirname, "../../assets/qrcode.png")
-      try {
-        await QRCode.toFile(qrPath, qr)
-        console.log(`💾 QR Code também salvo como imagem em: ${qrPath}`)
-      } catch (err) {
-        console.error("⚠️ Erro ao salvar imagem do QR Code:", err)
-      }
-    })
-
-    this.client.on("ready", () => {
-      console.log("✅ WhatsApp conectado! Bot da Barber (MVC) rodando.")
-      this.deleteQrFile()
-    })
-
-    this.client.on("auth_failure", async (msg) => {
-      console.error("❌ Falha na autenticação do WhatsApp Web:", msg)
-      await this.cleanAuthAndRestart()
-    })
-
-    this.client.on("disconnected", async (reason) => {
-      console.log("⚠️ Cliente desconectado do WhatsApp Web:", reason)
-      await this.cleanAuthAndRestart()
-    })
-
-    this.client.on("message", (msg) => {
-      this.chatController.handleMessage(msg)
-    })
-
-    this.client.initialize()
+  _ensureChatController() {
+    if (!this.chatController) {
+      this.chatController = new ChatController(this.clientAdapter)
+    }
   }
 
-  async cleanAuthAndRestart() {
-    console.log("🔄 Tentando reiniciar o bot e limpar cache expirado...")
-    try {
-      if (this.client) {
-        await this.client.destroy().catch(() => {})
-      }
-    } catch (err) {
-      console.error("⚠️ Erro ao destruir o cliente:", err)
+  _normalizeIncomingMessage(waMsg) {
+    const remoteJid = waMsg?.key?.remoteJid
+    if (!remoteJid || !waMsg.message) return null
+    if (
+      remoteJid === "status@broadcast" ||
+      remoteJid.endsWith("@g.us") ||
+      remoteJid.endsWith("@newsletter")
+    ) {
+      return null
     }
 
-    const authPath = path.join(__dirname, "../../.wwebjs_auth")
-    if (fs.existsSync(authPath)) {
+    return {
+      from: remoteJid,
+      fromMe: Boolean(waMsg.key?.fromMe),
+      body: extractMessageText(waMsg),
+      getChat: async () => ({
+        isGroup: remoteJid.endsWith("@g.us"),
+        sendStateTyping: async () => {
+          if (this.sock && typeof this.sock.sendPresenceUpdate === "function") {
+            await this.sock
+              .sendPresenceUpdate("composing", remoteJid)
+              .catch(() => {})
+          }
+        },
+      }),
+    }
+  }
+
+  async initialize() {
+    if (this.isShuttingDown) return
+
+    this._ensureChatController()
+    const { sock, saveCreds } = await this.socketFactory({
+      authPath: this.authPath,
+    })
+    this.sock = sock
+
+    sock.ev.on("creds.update", saveCreds)
+
+    sock.ev.on("connection.update", async (update) => {
+      const { connection, lastDisconnect, qr } = update
+
+      if (qr) {
+        console.log("📲 Escaneie o QR Code abaixo com o WhatsApp:")
+        qrcodeTerminal.generate(qr, { small: true })
+        try {
+          fs.mkdirSync(path.dirname(this.qrPath), { recursive: true })
+          await QRCode.toFile(this.qrPath, qr)
+          console.log(`💾 QR Code também salvo como imagem em: ${this.qrPath}`)
+        } catch (err) {
+          console.error("⚠️ Erro ao salvar imagem do QR Code:", err)
+        }
+      }
+
+      if (connection === "open") {
+        console.log("✅ WhatsApp conectado! Bot da Barber (Baileys) rodando.")
+        this.deleteQrFile()
+      }
+
+      if (connection === "close") {
+        const statusCode =
+          lastDisconnect?.error?.output?.statusCode ??
+          lastDisconnect?.error?.statusCode
+
+        if (statusCode === DISCONNECT_REASON.connectionReplaced) {
+          console.error(
+            "⚠️ Sessão substituída por outro dispositivo/instância. Reconexão automática interrompida."
+          )
+          return
+        }
+
+        const shouldClearAuth =
+          statusCode === DISCONNECT_REASON.loggedOut ||
+          statusCode === DISCONNECT_REASON.forbidden
+
+        console.log(
+          `⚠️ Conexão WhatsApp fechada (código: ${statusCode ?? "desconhecido"}).`
+        )
+        await this.restart({
+          clearAuth: shouldClearAuth,
+          immediate: statusCode === DISCONNECT_REASON.restartRequired,
+        })
+      }
+    })
+
+    sock.ev.on("messages.upsert", ({ messages = [], type }) => {
+      if (type !== "notify") return
+      for (const waMsg of messages) {
+        const normalized = this._normalizeIncomingMessage(waMsg)
+        if (normalized) {
+          this.chatController.handleMessage(normalized)
+        }
+      }
+    })
+  }
+
+  async restart({ clearAuth = false, immediate = false } = {}) {
+    if (this.isRestarting || this.isShuttingDown) return
+    this.isRestarting = true
+
+    console.log(
+      clearAuth
+        ? "🔄 Sessão encerrada. Limpando credenciais e gerando novo pareamento..."
+        : "🔄 Reconectando ao WhatsApp preservando credenciais..."
+    )
+
+    try {
+      if (this.sock && typeof this.sock.end === "function") {
+        await Promise.resolve(this.sock.end(undefined)).catch(() => {})
+      }
+    } catch (err) {
+      console.error("⚠️ Erro ao encerrar socket:", err)
+    }
+    this.sock = null
+
+    if (clearAuth && fs.existsSync(this.authPath)) {
       try {
-        fs.rmSync(authPath, { recursive: true, force: true })
-        console.log("🧹 Cache de autenticação (.wwebjs_auth) limpo com sucesso.")
+        fs.rmSync(this.authPath, { recursive: true, force: true })
+        console.log("🧹 Credenciais de autenticação removidas com sucesso.")
       } catch (err) {
         console.error("⚠️ Erro ao limpar diretório de autenticação:", err)
       }
@@ -87,33 +237,48 @@ class BarberBot {
 
     this.deleteQrFile()
 
-    console.log("⏳ Reiniciando inicialização do bot em 5 segundos...")
-    setTimeout(() => {
-      this.createNewClient()
-      this.initialize()
-    }, 5000)
+    const delayMs = immediate ? 0 : this.restartDelayMs
+    console.log(
+      `⏳ Reiniciando conexão do bot em ${delayMs / 1000} segundos...`
+    )
+    this._restartTimer = setTimeout(() => {
+      this._restartTimer = null
+      this.isRestarting = false
+      if (!this.isShuttingDown) {
+        this.initialize().catch((err) => {
+          console.error("❌ Erro ao reinicializar socket Baileys:", err)
+        })
+      }
+    }, delayMs)
   }
 
   deleteQrFile() {
-    const qrPath = path.join(__dirname, "../../assets/qrcode.png")
-    if (fs.existsSync(qrPath)) {
+    if (fs.existsSync(this.qrPath)) {
       try {
-        fs.unlinkSync(qrPath)
+        fs.unlinkSync(this.qrPath)
         console.log("🗑️ Arquivo de QR Code temporário removido.")
       } catch (err) {
         console.error("⚠️ Erro ao deletar o arquivo do QR Code:", err)
       }
     }
   }
+
+  async shutdown() {
+    this.isShuttingDown = true
+    if (this._restartTimer) {
+      clearTimeout(this._restartTimer)
+      this._restartTimer = null
+    }
+    if (this.chatController) {
+      this.chatController.dispose()
+    }
+    if (this.sock && typeof this.sock.end === "function") {
+      await Promise.resolve(this.sock.end(undefined)).catch(() => {})
+    }
+    this.sock = null
+    this.deleteQrFile()
+  }
 }
 
-// Captura erros inesperados e evita que o processo caia
-process.on("unhandledRejection", (reason, promise) => {
-  console.error("💥 Rejeição Não Tratada em Promessa:", reason)
-})
-
-process.on("uncaughtException", (error) => {
-  console.error("💥 Exceção Não Capturada:", error)
-})
-
+BarberBot.extractMessageText = extractMessageText
 module.exports = BarberBot

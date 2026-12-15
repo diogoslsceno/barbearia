@@ -1,11 +1,16 @@
 const DataModel = require("../models/DataModel")
+const config = require("../../config/barbershop")
 const { getSaudacao } = require("../../shared/utils")
+
+function formatOptionNumber(index) {
+  return index <= 9 ? `${index}️⃣` : `${index}.`
+}
 
 class BotView {
   static menuPrincipal() {
     return (
       "━━━━━━━━━━━━━━━━━━━━━━\n" +
-      "✂️  *BARBER* — Menu Principal\n" +
+      `✂️  *${config.NAME.toUpperCase()}* — Menu Principal\n` +
       "━━━━━━━━━━━━━━━━━━━━━━\n\n" +
       "1️⃣  Agendar horário\n" +
       "2️⃣  Ver serviços e preços\n" +
@@ -35,14 +40,47 @@ class BotView {
     return txt
   }
 
-  static menuHorarios() {
+  static menuHorarios(horarios = DataModel.HORARIOS) {
     let txt =
       "━━━━━━━━━━━━━━━━━━━━━━\n🕐  *Horários Disponíveis*\n━━━━━━━━━━━━━━━━━━━━━━\n\n"
-    DataModel.HORARIOS.forEach((h, i) => {
-      txt += `${i + 1}️⃣  ${h}\n`
+    horarios.forEach((h, i) => {
+      txt += `${formatOptionNumber(i + 1)}  ${h}\n`
     })
     txt += "\n_Digite o número do horário desejado._"
     return txt
+  }
+
+  static solicitarData() {
+    return "🗓  *Qual a data desejada?*\n\nDigite no formato *DD/MM/YYYY*\nEx: _25/06/2026_"
+  }
+
+  static erroDataInvalidaOuPassada() {
+    return "⚠️  Data inválida ou passada. Digite uma data futura no formato *DD/MM/YYYY*."
+  }
+
+  static erroDomingoFechado() {
+    return "⚠️  Não abrimos aos domingos. Escolha outro dia. 😊"
+  }
+
+  static erroFormatoData() {
+    return "⚠️  Formato inválido. Digite a data assim: *DD/MM/YYYY*\nEx: _25/06/2026_"
+  }
+
+  static erroSemHorariosDisponiveis(date, barber) {
+    return (
+      `⚠️  Não há horários disponíveis em *${date}* com *${barber}*.\n\n` +
+      "Por favor, escolha outra data no formato *DD/MM/YYYY* ou digite *menu* para voltar."
+    )
+  }
+
+  static erroHorarioOcupado(horariosDisponiveis) {
+    if (!horariosDisponiveis || horariosDisponiveis.length === 0) {
+      return "⚠️  Esse horário acabou de ser reservado e não há mais vagas neste dia. Digite outra data (*DD/MM/YYYY*) ou *menu*."
+    }
+    return (
+      "⚠️  Esse horário acabou de ser reservado por outro cliente.\n\n" +
+      this.menuHorarios(horariosDisponiveis)
+    )
   }
 
   static resumoAgendamento(data) {
@@ -59,8 +97,31 @@ class BotView {
     )
   }
 
-  static mensagemBoasVindas() {
-    return `${getSaudacao()}! 👋 Bem-vindo à *Barber*.\n\n${this.menuPrincipal()}`
+  static agendamentoConfirmado(data) {
+    return (
+      "✅  *Agendamento confirmado!*\n\n" +
+      `✂️  ${data.service.nome}\n` +
+      `💈  ${data.barber}\n` +
+      `🗓  ${data.date} às ${data.time}\n\n` +
+      "Te esperamos! Qualquer dúvida é só chamar. ✂️\n\n" +
+      "_Digite *menu* para voltar ao início._"
+    )
+  }
+
+  static agendamentoCancelado() {
+    return "❌ Agendamento cancelado.\n\n" + this.menuPrincipal()
+  }
+
+  static instrucaoConfirmacao() {
+    return "Digite *1* para confirmar ou *2* para cancelar."
+  }
+
+  static atendimentoHumano() {
+    return "📞 *Atendimento Humano*\n\nUm de nossos atendentes vai entrar em contato em instantes.\n\nEnquanto isso, pode digitar *menu* para voltar ao início. 😊"
+  }
+
+  static mensagemBoasVindas(now) {
+    return `${getSaudacao(now)}! 👋 Bem-vindo à *${config.NAME}*.\n\n${this.menuPrincipal()}`
   }
 
   static localizacaoEHorarios() {
