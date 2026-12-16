@@ -46,16 +46,22 @@ class BotView {
     horarios.forEach((h, i) => {
       txt += `${formatOptionNumber(i + 1)}  ${h}\n`
     })
-    txt += "\n_Digite o número do horário desejado._"
+    txt += "\n_Digite o número ou o horário desejado (ex: 1 ou 14:00)._"
     return txt
   }
 
   static solicitarData() {
-    return "🗓  *Qual a data desejada?*\n\nDigite no formato *DD/MM/YYYY*\nEx: _25/06/2026_"
+    return (
+      "🗓  *Qual a data desejada?*\n\n" +
+      "Você pode digitar a data ou escrever normalmente:\n" +
+      "• _18/12/2026_ ou _18 12 2026_\n" +
+      "• _18 de dezembro_ ou _18/12_\n" +
+      "• _hoje_, _amanhã_ ou _sexta_"
+    )
   }
 
   static erroDataInvalidaOuPassada() {
-    return "⚠️  Data inválida ou passada. Digite uma data futura no formato *DD/MM/YYYY*."
+    return "⚠️  Data inválida ou passada. Digite uma data futura (ex: *18/12/2026* ou *18 de dezembro*)."
   }
 
   static erroDomingoFechado() {
@@ -63,7 +69,13 @@ class BotView {
   }
 
   static erroFormatoData() {
-    return "⚠️  Formato inválido. Digite a data assim: *DD/MM/YYYY*\nEx: _25/06/2026_"
+    return (
+      "⚠️  Não entendi a data.\n\n" +
+      "Você pode escrever assim:\n" +
+      "• _18/12/2026_ ou _18 12 2026_\n" +
+      "• _18 de dezembro_ ou _18/12_\n" +
+      "• _hoje_, _amanhã_ ou dia da semana"
+    )
   }
 
   static erroSemHorariosDisponiveis(date, barber) {
@@ -93,7 +105,7 @@ class BotView {
       `🗓  Data:      *${data.date}*\n` +
       `🕐  Horário:   *${data.time}*\n` +
       `💰  Valor:     *${data.service.preco}*\n\n` +
-      "Digite *1* para confirmar ou *2* para cancelar."
+      "Digite *1* (ou *sim*) para confirmar ou *2* (ou *cancelar*) para cancelar."
     )
   }
 
@@ -113,7 +125,7 @@ class BotView {
   }
 
   static instrucaoConfirmacao() {
-    return "Digite *1* para confirmar ou *2* para cancelar."
+    return "Digite *1* (ou *sim*) para confirmar ou *2* (ou *cancelar*) para cancelar."
   }
 
   static atendimentoHumano() {

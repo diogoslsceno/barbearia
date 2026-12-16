@@ -6,9 +6,10 @@ const BookingRepository = require("../models/BookingRepository")
 const BookingController = require("./BookingController")
 const MessageQueue = require("../services/MessageQueue")
 const { typing } = require("../../shared/utils")
-
-const MENU_REQUEST_REGEX =
-  /^(menu|oi|olá|ola|oie|bom dia|boa tarde|boa noite|inicio|início|start|0)$/i
+const {
+  isGreetingOrMenu,
+  resolveMainMenuOption,
+} = require("../../shared/inputParser")
 
 class ChatController {
   constructor(
@@ -59,11 +60,25 @@ class ChatController {
     try {
       const number = msg.from
       const text = msg.body ? msg.body.trim() : ""
-      const textL = text.toLowerCase()
       const session = this.sessionModel.get(number)
 
-      if (MENU_REQUEST_REGEX.test(textL)) {
+      if (isGreetingOrMenu(text)) {
         this.sessionModel.reset(number)
+        await this.typingFn(chat)
+        await this.client.sendMessage(
+          number,
+          BotView.mensagemBoasVindas(this.nowProvider())
+        )
+        this.sessionModel.setStep(number, "menu")
+        return
+      }
+
+      if (session.step === "start") {
+        const directIntent = resolveMainMenuOption(text)
+        if (directIntent) {
+          await this._handleMainMenu(number, directIntent, chat)
+          return
+        }
         await this.typingFn(chat)
         await this.client.sendMessage(
           number,
@@ -81,7 +96,7 @@ class ChatController {
       )
       if (handledByBooking) return
 
-      if (session.step === "menu" || session.step === "start") {
+      if (session.step === "menu") {
         await this._handleMainMenu(number, text, chat)
         return
       }
@@ -98,7 +113,8 @@ class ChatController {
   }
 
   async _handleMainMenu(number, text, chat) {
-    switch (text) {
+    const option = resolveMainMenuOption(text)
+    switch (option) {
       case "1":
       case "2":
         this.sessionModel.setStep(number, "agendar_servico")

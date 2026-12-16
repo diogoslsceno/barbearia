@@ -227,3 +227,81 @@ test("BookingController handles SLOT_TAKEN race gracefully at confirmation", asy
   const booked = await bookingRepository.getBookedTimes("Carlos", "23/06/2026")
   assert.deepEqual(booked, ["09:00"])
 })
+
+test("Booking flow accepts natural dates like '18 12 2026' and '18 de dezembro'", async (t) => {
+  const { controller, sent, bookingRepository, makeMsg } = createHarness(
+    t,
+    "2026-12-16T11:30:00-03:00"
+  )
+  const user1 = "5511999990021@c.us"
+  const user2 = "5511999990022@c.us"
+
+  // User 1 types "18 12 2026" (the exact case from melhoria.jpeg)
+  await controller.handleMessage(makeMsg(user1, "oi"))
+  await controller.handleMessage(makeMsg(user1, "1"))
+  await controller.handleMessage(makeMsg(user1, "1"))
+  await controller.handleMessage(makeMsg(user1, "1"))
+  await controller.handleMessage(makeMsg(user1, "18 12 2026"))
+  assert.match(sent.at(-1).body, /Horários Disponíveis/)
+
+  await controller.handleMessage(makeMsg(user1, "1")) // 09:00
+  assert.match(sent.at(-1).body, /18\/12\/2026/)
+  await controller.handleMessage(makeMsg(user1, "1"))
+  assert.match(sent.at(-1).body, /Agendamento confirmado/)
+
+  // User 2 types "18 de dezembro" -> sees 09:00 already taken for Carlos on 18/12/2026
+  await controller.handleMessage(makeMsg(user2, "oi"))
+  await controller.handleMessage(makeMsg(user2, "1"))
+  await controller.handleMessage(makeMsg(user2, "1"))
+  await controller.handleMessage(makeMsg(user2, "1"))
+  await controller.handleMessage(makeMsg(user2, "18 de dezembro"))
+  assert.match(sent.at(-1).body, /Horários Disponíveis/)
+  assert.doesNotMatch(sent.at(-1).body, /09:00/)
+
+  const booked = await bookingRepository.getBookedTimes("Carlos", "18/12/2026")
+  assert.deepEqual(booked, ["09:00"])
+})
+
+test("Natural language booking flow and 'voltar' navigation work end-to-end", async (t) => {
+  const { controller, sent, bookingRepository, makeMsg } = createHarness(
+    t,
+    "2026-12-16T10:00:00-03:00"
+  )
+  const user1 = "5511999990031@c.us"
+  const user2 = "5511999990032@c.us"
+
+  // Conversational greeting without intent gets welcome menu instead of invalid option
+  await controller.handleMessage(makeMsg(user1, "Olá, tudo bem?"))
+  assert.match(sent.at(-1).body, /Menu Principal/)
+
+  // Direct intent on first message jumps straight to service selection
+  await controller.handleMessage(makeMsg(user2, "Oi, quero agendar um horário"))
+  assert.match(sent.at(-1).body, /Nossos Serviços/)
+
+  await controller.handleMessage(makeMsg(user2, "corte e barba"))
+  assert.match(sent.at(-1).body, /Escolha o Barbeiro/)
+
+  await controller.handleMessage(makeMsg(user2, "com o Tiago"))
+  assert.match(sent.at(-1).body, /Qual a data desejada/)
+
+  // Step back to barber and re-select Matheus
+  await controller.handleMessage(makeMsg(user2, "voltar"))
+  assert.match(sent.at(-1).body, /Escolha o Barbeiro/)
+
+  await controller.handleMessage(makeMsg(user2, "Matheus"))
+  await controller.handleMessage(makeMsg(user2, "18 de dezembro"))
+  assert.match(sent.at(-1).body, /Horários Disponíveis/)
+
+  await controller.handleMessage(makeMsg(user2, "14h"))
+  assert.match(sent.at(-1).body, /Confirmar Agendamento/)
+  assert.match(sent.at(-1).body, /Corte e Barba/)
+  assert.match(sent.at(-1).body, /Matheus/)
+  assert.match(sent.at(-1).body, /18\/12\/2026/)
+  assert.match(sent.at(-1).body, /14:00/)
+
+  await controller.handleMessage(makeMsg(user2, "sim!"))
+  assert.match(sent.at(-1).body, /Agendamento confirmado/)
+
+  const booked = await bookingRepository.getBookedTimes("Matheus", "18/12/2026")
+  assert.deepEqual(booked, ["14:00"])
+})
